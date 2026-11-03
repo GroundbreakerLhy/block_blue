@@ -28,6 +28,19 @@ const REPLACED_ATTR = "data-block-blue-replaced";
 /** CSS selectors for containers that may hold verified badges */
 const SELECTORS = ['[data-testid="tweet"]', '[data-testid="UserCell"]'];
 
+/** Containers that render a user bio (profile header, hover card, user cell) */
+const BIO_SELECTOR = '[data-testid="UserDescription"]';
+
+/** Hover cards may render the bio as a plain `[dir="auto"]` node */
+const HOVER_CARD_SELECTOR = '[data-testid="HoverCard"]';
+
+/** Name blocks whose text must not be treated as a bio */
+const NAME_BLOCK_SELECTOR =
+  '[data-testid="User-Name"], [data-testid="UserName"]';
+
+/** Matches the uppercase AI acronym anywhere, or any-case standalone "ai" */
+const AI_BIO_PATTERN = /AI|\b[aA][iI]\b/;
+
 /**
  * Partial aria-label keywords used by Twitter for the verified badge
  * across different locales (case-insensitive matching).
@@ -63,6 +76,7 @@ const BADGE_TYPES = Object.freeze({
   BLUE: "blue",
   GOLD: "gold",
   GRAY: "gray",
+  BIO: "bio",
 });
 
 // ============================================================
@@ -76,10 +90,14 @@ const settings = {
   hideGold: false,
   hideGray: false,
   whitelist: [],
+  aiBlocked: [],
 };
 
 /** Whitelist stored as a Set for O(1) lookup (lowercase usernames) */
 let whitelistSet = new Set();
+
+/** Usernames blocked for mentioning AI in their bio (lowercase) */
+let aiBlockedSet = new Set();
 
 /** Running count of elements hidden during this page session */
 let hiddenCount = 0;
@@ -90,8 +108,11 @@ let observer = null;
 /** Timer id for batched storage writes of hiddenCount */
 let saveTimer = null;
 
-/** Flag to skip onChanged events triggered by our own whitelist saves */
-let _selfSavingWhitelist = false;
+/** Timer id for batched storage writes of aiBlocked */
+let aiSaveTimer = null;
+
+/** Flag to skip onChanged events triggered by our own user-list saves */
+let _selfSaving = false;
 
 /** Session-only pause flag. Resets naturally when the page is refreshed. */
 let sessionUnblocked = false;
@@ -106,6 +127,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   hideGold: false,
   hideGray: false,
   whitelist: [],
+  aiBlocked: [],
   hiddenCount: 0,
 });
 
@@ -139,6 +161,10 @@ async function loadSettings() {
     Array.isArray(result.whitelist) ? result.whitelist : [],
   );
   whitelistSet = new Set(settings.whitelist.map((u) => u.toLowerCase()));
+  settings.aiBlocked = sortWhitelist(
+    Array.isArray(result.aiBlocked) ? result.aiBlocked : [],
+  );
+  aiBlockedSet = new Set(settings.aiBlocked.map((u) => u.toLowerCase()));
   hiddenCount = typeof result.hiddenCount === "number" ? result.hiddenCount : 0;
 }
 
@@ -272,17 +298,195 @@ function getBadgeColorType(svg) {
  * Looks for the first `<a>` whose href is a bare `/@username` path.
  *
  * @param {HTMLElement} element
+ * @param {HTMLElement|null} exclude – Links inside this subtree are ignored.
  * @returns {string|null} Lowercase username (without @), or null.
  */
-function extractUsername(element) {
-  const links = element.querySelectorAll('a[role="link"][href]');
+function extractUsername(element, exclude = null) {
+  const links = element.querySelectorAll("a[href]");
   for (const link of links) {
+    if (exclude && exclude.contains(link)) continue;
     const href = link.getAttribute("href");
     if (!href) continue;
     const m = href.match(/^\/([a-zA-Z0-9_]{1,15})$/);
     if (m) return m[1].toLowerCase();
   }
   return null;
+}
+
+// ============================================================
+// Bio Scanning
+// ============================================================
+
+/**
+ * Find the owner of a bio element by walking up to the nearest ancestor
+ * that links to a bare /username path.  Hover cards are excluded from the
+ * profile-URL fallback because their owner differs from the page owner.
+ *
+ * @param {HTMLElement} bio
+ * @returns {string|null} Lowercase username, or null.
+ */
+function extractBioUsername(bio) {
+  // A hover card always belongs to its own header link, even when the bio
+  // mentions somebody else.
+  const card = bio.closest(HOVER_CARD_SELECTOR);
+  if (card) return extractUsername(card);
+
+  for (
+    let node = bio.parentElement, depth = 0;
+    node && depth < 6;
+    node = node.parentElement, depth++
+  ) {
+    const username = extractUsername(node, bio);
+    if (username) return username;
+  }
+
+  const match = location.pathname.match(/^\/([a-zA-Z0-9_]{1,15})\/?$/);
+  return match ? match[1].toLowerCase() : null;
+}
+
+/**
+ * Collect bio elements under a subtree.  Hover cards that render the
+ * description without a testid fall back to their longest plain
+ * `[dir="auto"]` text node, excluding names, handles, links and buttons.
+ *
+ * @param {HTMLElement} root
+ * @returns {Set<HTMLElement>}
+ */
+function collectBios(root) {
+  const bios = new Set();
+  if (root.matches(BIO_SELECTOR)) bios.add(root);
+  root.querySelectorAll(BIO_SELECTOR).forEach((el) => bios.add(el));
+
+  const cards = [
+    ...(root.matches(HOVER_CARD_SELECTOR) ? [root] : []),
+    ...root.querySelectorAll(HOVER_CARD_SELECTOR),
+  ];
+
+  for (const card of cards) {
+    if (card.querySelector(BIO_SELECTOR)) continue;
+
+    const candidates = [...card.querySelectorAll('[dir="auto"]')]
+      .filter((el) => {
+        const text = (el.textContent || "").trim();
+        return (
+          text &&
+          !text.startsWith("@") &&
+          !el.closest(`a, ${NAME_BLOCK_SELECTOR}, [role="button"]`)
+        );
+      })
+      .sort(
+        (a, b) => (b.textContent || "").length - (a.textContent || "").length,
+      );
+
+    if (!candidates.length) continue;
+    candidates.sort(
+      (a, b) => (b.textContent || "").length - (a.textContent || "").length,
+    );
+    bios.add(candidates[0]);
+  }
+
+  return bios;
+}
+
+/**
+ * Scan all bios under a subtree and remember every user whose bio mentions
+ * AI.  Newly matched usernames are pushed to the persisted block list.
+ *
+ * @param {HTMLElement} root
+ * @returns {Set<string>} Usernames added by this scan.
+ */
+function scanBios(root) {
+  const matched = new Set();
+  for (const bio of collectBios(root)) {
+    if (!AI_BIO_PATTERN.test(bio.textContent || "")) continue;
+
+    const username = extractBioUsername(bio);
+    if (!username || whitelistSet.has(username) || aiBlockedSet.has(username))
+      continue;
+
+    aiBlockedSet.add(username);
+    settings.aiBlocked.push(username);
+    matched.add(username);
+  }
+
+  if (matched.size) {
+    settings.aiBlocked = sortWhitelist(settings.aiBlocked);
+    saveAiBlockedNow();
+  }
+
+  return matched;
+}
+
+/**
+ * Re-evaluate container elements that belong to the given usernames.
+ *
+ * @param {Set<string>} usernames
+ */
+function reprocessUsers(usernames) {
+  document.querySelectorAll(SELECTORS.join(", ")).forEach((element) => {
+    if (!usernames.has(extractUsername(element))) return;
+    if (element.getAttribute(REPLACED_ATTR)) return;
+    element.removeAttribute(PROCESSED_ATTR);
+    processElement(element);
+  });
+}
+
+/**
+ * Accept an AI bio forwarded by the GraphQL interceptor.
+ *
+ * @param {string} username
+ * @param {string} description
+ */
+function acceptBio(username, description) {
+  if (!username || !description || !AI_BIO_PATTERN.test(description)) return;
+
+  const name = username.toLowerCase();
+  if (whitelistSet.has(name) || aiBlockedSet.has(name)) return;
+
+  aiBlockedSet.add(name);
+  settings.aiBlocked.push(name);
+  settings.aiBlocked = sortWhitelist(settings.aiBlocked);
+
+  if (aiSaveTimer) clearTimeout(aiSaveTimer);
+  aiSaveTimer = setTimeout(saveAiBlockedNow, 500);
+
+  reprocessUsers(new Set([name]));
+}
+
+/**
+ * A followed account must never be blocked for its bio.  Drop it from the AI
+ * list and restore anything already replaced.
+ *
+ * @param {string} username
+ */
+function acceptFollowing(username) {
+  if (!username) return;
+
+  const name = username.toLowerCase();
+  if (!aiBlockedSet.has(name)) return;
+
+  aiBlockedSet.delete(name);
+  settings.aiBlocked = settings.aiBlocked.filter((u) => u !== name);
+  saveAiBlockedNow();
+  unblockUser(name);
+}
+
+/**
+ * Listen for bios and follow relationships captured from X's GraphQL
+ * responses, then ask the main-world interceptor to replay anything it saw
+ * before this script started.
+ */
+function setupBioFeed() {
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.source !== "block-blue") return;
+
+    if (data.type === "bio") acceptBio(data.username, data.description);
+    if (data.type === "following") acceptFollowing(data.username);
+  });
+
+  window.postMessage({ source: "block-blue", type: "replay" }, "*");
 }
 
 // ============================================================
@@ -294,9 +498,24 @@ function extractUsername(element) {
  */
 function saveWhitelistNow() {
   if (!isContextValid()) return;
-  _selfSavingWhitelist = true;
+  _selfSaving = true;
   chrome.storage.sync.set({ whitelist: settings.whitelist }, () => {
-    _selfSavingWhitelist = false;
+    _selfSaving = false;
+  });
+}
+
+/**
+ * Save the AI-blocked username list immediately.
+ */
+function saveAiBlockedNow() {
+  if (!isContextValid()) return;
+  if (aiSaveTimer) {
+    clearTimeout(aiSaveTimer);
+    aiSaveTimer = null;
+  }
+  _selfSaving = true;
+  chrome.storage.sync.set({ aiBlocked: settings.aiBlocked }, () => {
+    _selfSaving = false;
   });
 }
 
@@ -350,6 +569,31 @@ function isFollowedInElement(element) {
 }
 
 /**
+ * Resolve the username a follow/unfollow button belongs to.  X encodes the
+ * numeric user id in `data-testid`, so the owner must be read from the
+ * surrounding profile link instead of the testid prefix.
+ *
+ * @param {HTMLElement} button
+ * @returns {string|null} Lowercase username, or null.
+ */
+function followButtonUsername(button) {
+  for (
+    let node = button.parentElement, depth = 0;
+    node && depth < 8;
+    node = node.parentElement, depth++
+  ) {
+    const username = extractUsername(node, button);
+    if (username) return username;
+  }
+
+  // Profile header: fall back to the page owner when the button sits inside
+  // the primary column and no profile link was found above it.
+  if (!button.closest('[data-testid="primaryColumn"]')) return null;
+  const match = location.pathname.match(/^\/([a-zA-Z0-9_]{1,15})(?:\/|$)/);
+  return match ? match[1].toLowerCase() : null;
+}
+
+/**
  * Check whether an unfollow button for this username exists anywhere
  * on the current page (sidebar, profile header, other UserCells).
  *
@@ -357,7 +601,53 @@ function isFollowedInElement(element) {
  * @returns {boolean}
  */
 function isFollowedOnPage(username) {
-  return !!document.querySelector(`[data-testid="${username}-unfollow"]`);
+  if (!username) return false;
+  for (const button of document.querySelectorAll('[data-testid$="-unfollow"]')) {
+    if (followButtonUsername(button) === username) return true;
+  }
+  return false;
+}
+
+/**
+ * Restore any placeholder-replaced elements that belong to a username.
+ *
+ * @param {string} username – Lowercase username
+ */
+function unblockUser(username) {
+  document.querySelectorAll(SELECTORS.join(", ")).forEach((element) => {
+    const owner = element._blockBlueUsername || extractUsername(element);
+    if (owner !== username) return;
+    if (element.getAttribute(REPLACED_ATTR)) restoreElement(element);
+    element.removeAttribute(PROCESSED_ATTR);
+    processElement(element);
+  });
+}
+
+/**
+ * Learn every visible follow relationship under a subtree and whitelist those
+ * users before any blocking decision is made.  Runs on first paint, route
+ * changes and mutations, so a followed account is exempt even when its bio
+ * triggers the AI rule.
+ *
+ * @param {HTMLElement} root
+ */
+function learnFollowedUsers(root) {
+  const buttons = [
+    ...(root.matches('[data-testid$="-unfollow"]') ? [root] : []),
+    ...root.querySelectorAll('[data-testid$="-unfollow"]'),
+  ];
+
+  let changed = false;
+  for (const button of buttons) {
+    const username = followButtonUsername(button);
+    if (!username || whitelistSet.has(username)) continue;
+
+    addToWhitelist(username);
+    unblockUser(username);
+    changed = true;
+  }
+
+  if (changed) saveWhitelistNow();
 }
 
 /**
@@ -390,27 +680,18 @@ function setupFollowClickListener() {
       // Detect click on an unfollow button → user is about to unfollow
       const unfollowBtn = e.target.closest('[data-testid$="-unfollow"]');
       if (unfollowBtn) {
-        const match = (unfollowBtn.getAttribute("data-testid") || "").match(
-          /^(.+)-unfollow$/,
-        );
-        if (match?.[1]) {
-          const username = match[1].toLowerCase();
-          // Twitter shows a confirmation dialog; wait for it to be dismissed
-          setTimeout(() => {
-            if (!isContextValid()) return;
-            // If the unfollow button is gone → unfollow was confirmed
-            if (
-              !document.querySelector(
-                `[data-testid="${match[1]}-unfollow"], [data-testid="${username}-unfollow"]`,
-              )
-            ) {
-              if (removeFromWhitelist(username)) {
-                saveWhitelistNow();
-                rescanAll();
-              }
-            }
-          }, 2000);
-        }
+        const username = followButtonUsername(unfollowBtn);
+        if (!username) return;
+
+        // Twitter shows a confirmation dialog; wait for it to be dismissed
+        setTimeout(() => {
+          if (!isContextValid()) return;
+          // If no unfollow button for this user remains → unfollow confirmed
+          if (!isFollowedOnPage(username) && removeFromWhitelist(username)) {
+            saveWhitelistNow();
+            rescanAll();
+          }
+        }, 2000);
         return;
       }
 
@@ -418,18 +699,13 @@ function setupFollowClickListener() {
       const followBtn = e.target.closest(
         '[data-testid$="-follow"]:not([data-testid$="-unfollow"])',
       );
-      if (followBtn) {
-        const match = (followBtn.getAttribute("data-testid") || "").match(
-          /^(.+)-follow$/,
-        );
-        if (match?.[1]) {
-          const username = match[1].toLowerCase();
-          // Follow is instant (no dialog) — save immediately
-          if (addToWhitelist(username)) {
-            saveWhitelistNow();
-            rescanAll();
-          }
-        }
+      if (!followBtn) return;
+
+      const username = followButtonUsername(followBtn);
+      // Follow is instant (no dialog) — save immediately
+      if (username && addToWhitelist(username)) {
+        saveWhitelistNow();
+        rescanAll();
       }
     },
     true,
@@ -447,6 +723,7 @@ const BADGE_LABELS = Object.freeze({
   [BADGE_TYPES.BLUE]: chrome.i18n.getMessage("badgeBlue"),
   [BADGE_TYPES.GOLD]: chrome.i18n.getMessage("badgeGold"),
   [BADGE_TYPES.GRAY]: chrome.i18n.getMessage("badgeGray"),
+  [BADGE_TYPES.BIO]: chrome.i18n.getMessage("badgeBio"),
 });
 
 /**
@@ -458,6 +735,9 @@ const BADGE_LABELS = Object.freeze({
  * @param {string}      badgeType – One of BADGE_TYPES values
  */
 function replaceWithPlaceholder(element, badgeType) {
+  // Remember the author before moving the original children out of the DOM
+  element._blockBlueUsername = extractUsername(element);
+
   // Stash original children so we can restore on click
   const fragment = document.createDocumentFragment();
   while (element.firstChild) {
@@ -516,6 +796,7 @@ function restoreElement(element) {
 
   delete element._blockBlueOriginal;
   delete element._blockBlueOriginalPadding;
+  delete element._blockBlueUsername;
 
   // Keep PROCESSED_ATTR so it won't be re-hidden until a full rescan
 }
@@ -525,15 +806,15 @@ function restoreElement(element) {
 // ============================================================
 
 /**
- * Decide whether a container element should be hidden based on the
- * verified badge it contains and the current user settings.
- *
- * @param {HTMLElement} element – A tweet / user-cell container
- * @returns {boolean}
- */
-/**
  * Check whether a container element should be blocked, and if so return
- * the badge type.  Returns `null` when the element should NOT be blocked.
+ * the reason/badge type.  Returns `null` when the element should NOT be
+ * blocked.
+ *
+ * A blue badge always takes precedence: a blue author is handled as Blue
+ * (or not at all when blue blocking is off), never as AI Bio.  Gold/gray
+ * authors whose type toggle is off fall through to the AI-bio rule, as do
+ * authors without any badge.  All paths share the whitelist / following
+ * exemptions.
  *
  * @param {HTMLElement} element – A tweet / user-cell container
  * @returns {string|null}  One of BADGE_TYPES values, or null.
@@ -541,10 +822,12 @@ function restoreElement(element) {
 function getBlockBadgeType(element) {
   if (!settings.enabled || sessionUnblocked) return null;
 
-  const svgs = element.querySelectorAll("svg");
+  const username = extractUsername(element);
+  if (username && whitelistSet.has(username)) return null;
+
   let badgeType = null;
 
-  for (const svg of svgs) {
+  for (const svg of element.querySelectorAll("svg")) {
     if (!isVerifiedBadge(svg)) continue;
 
     // Ignore badges that live inside a quoted-tweet card (they belong to a
@@ -555,17 +838,18 @@ function getBlockBadgeType(element) {
     if (badgeType) break;
   }
 
-  // No recognised badge → do not block
-  if (!badgeType) return null;
+  if (badgeType === BADGE_TYPES.BLUE) {
+    if (!settings.hideBlue) return null;
+  } else {
+    const badgeHidden =
+      (badgeType === BADGE_TYPES.GOLD && settings.hideGold) ||
+      (badgeType === BADGE_TYPES.GRAY && settings.hideGray);
 
-  // Respect per-type toggles
-  if (badgeType === BADGE_TYPES.BLUE && !settings.hideBlue) return null;
-  if (badgeType === BADGE_TYPES.GOLD && !settings.hideGold) return null;
-  if (badgeType === BADGE_TYPES.GRAY && !settings.hideGray) return null;
-
-  // --- Whitelist check ---
-  const username = extractUsername(element);
-  if (username && whitelistSet.has(username)) return null;
+    if (!badgeHidden) {
+      if (!username || !aiBlockedSet.has(username)) return null;
+      badgeType = BADGE_TYPES.BIO;
+    }
+  }
 
   // --- Real-time follow detection (at processing time) ---
   if (username) {
@@ -609,12 +893,18 @@ function processElement(element) {
 }
 
 /**
- * Walk a DOM subtree and process every relevant container found inside it.
+ * Walk a DOM subtree: learn visible follow relationships, record any AI
+ * bios, then process every relevant container found inside it.
  *
  * @param {Node} root
  */
 function processTree(root) {
   if (!(root instanceof HTMLElement)) return;
+
+  learnFollowedUsers(root);
+
+  const matched = scanBios(root);
+  if (matched.size) reprocessUsers(matched);
 
   const selectorString = SELECTORS.join(", ");
 
@@ -674,6 +964,23 @@ function handleMutations(mutations) {
   if (!settings.enabled || sessionUnblocked || !isContextValid()) return;
 
   for (const mutation of mutations) {
+    const target =
+      mutation.target.nodeType === Node.ELEMENT_NODE
+        ? mutation.target
+        : mutation.target.parentElement;
+
+    if (target) {
+      // Bio text is often filled into an already-mounted card, so rescan the
+      // containing bio/card even when no new element was added.
+      const bio = target.closest(BIO_SELECTOR);
+      if (bio) {
+        processTree(bio);
+      } else {
+        const card = target.closest(HOVER_CARD_SELECTOR);
+        if (card) processTree(card);
+      }
+    }
+
     for (const node of mutation.addedNodes) {
       if (node.nodeType === Node.ELEMENT_NODE) {
         processTree(node);
@@ -694,6 +1001,7 @@ function startObserver() {
   observer.observe(document.body, {
     childList: true,
     subtree: true,
+    characterData: true,
   });
 }
 
@@ -795,9 +1103,13 @@ function setupStorageListener() {
     if (area !== "sync") return;
 
     const keys = Object.keys(changes);
-    // Skip internal saves (hiddenCount or our own whitelist sync)
+    // Skip internal saves (hiddenCount or our own user-list sync)
     if (keys.length === 1 && keys[0] === "hiddenCount") return;
-    if (_selfSavingWhitelist && keys.length === 1 && keys[0] === "whitelist")
+    if (
+      _selfSaving &&
+      keys.length === 1 &&
+      (keys[0] === "whitelist" || keys[0] === "aiBlocked")
+    )
       return;
 
     loadSettings().then(() => rescanAll());
@@ -827,6 +1139,7 @@ async function init() {
   }
 
   // Listeners are always active so the plugin can be toggled at runtime
+  setupBioFeed();
   setupMessageListener();
   setupStorageListener();
   setupUrlChangeDetection();

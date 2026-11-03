@@ -74,6 +74,9 @@
   "badgeGray": {
     "message": "Gray"
   },
+  "badgeBio": {
+    "message": "AI Bio"
+  },
   "badgeVerified": {
     "message": "Verified"
   },

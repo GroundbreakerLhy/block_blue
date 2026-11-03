@@ -52,6 +52,7 @@
 .block-blue-placeholder-dot--blue  { background: #1d9bf0; }
 .block-blue-placeholder-dot--gold  { background: #e5af1d; }
 .block-blue-placeholder-dot--gray  { background: #829aab; }
+.block-blue-placeholder-dot--bio   { background: #f91880; }
 
 /* "Show" link within the bar */
 .block-blue-placeholder-show {

@@ -10,6 +10,7 @@ const DEFAULT_SETTINGS = Object.freeze({
   hideGold: false,
   hideGray: false,
   whitelist: [],
+  aiBlocked: [],
   hiddenCount: 0,
 });
 

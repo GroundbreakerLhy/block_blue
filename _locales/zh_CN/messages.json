@@ -74,6 +74,9 @@
   "badgeGray": {
     "message": "灰标"
   },
+  "badgeBio": {
+    "message": "简介含AI"
+  },
   "badgeVerified": {
     "message": "认证"
   },
