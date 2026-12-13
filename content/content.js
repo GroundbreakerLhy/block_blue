@@ -894,18 +894,45 @@ function isOnFollowingTab() {
  * placeholder.  The placeholder's own click handler still runs.
  */
 function setupPlaceholderClickGuard() {
+  const barAtPoint = (event) => {
+    for (const bar of document.querySelectorAll(".block-blue-placeholder")) {
+      const rect = bar.getBoundingClientRect();
+      if (
+        event.clientX >= rect.left &&
+        event.clientX <= rect.right &&
+        event.clientY >= rect.top &&
+        event.clientY <= rect.bottom
+      ) {
+        return bar;
+      }
+    }
+    return null;
+  };
+
+  const reveal = (bar) => {
+    const element = bar.closest(`[${REPLACED_ATTR}]`);
+    if (!element) return;
+    element._blockBlueRevealed = true;
+    restoreElement(element);
+  };
+
   const guard = (event) => {
-    const target = event.target;
-    if (
-      target instanceof Element &&
-      target.closest(".block-blue-placeholder")
-    ) {
-      event.stopPropagation();
+    if (typeof event.button === "number" && event.button !== 0) return;
+    const bar = barAtPoint(event);
+    if (!bar) return;
+
+    if (event.type === "click") {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      reveal(bar);
+    } else {
+      event.stopImmediatePropagation();
     }
   };
 
   window.addEventListener("pointerdown", guard, true);
   window.addEventListener("mousedown", guard, true);
+  window.addEventListener("click", guard, true);
 }
 
 /**
@@ -1031,6 +1058,12 @@ function replaceWithPlaceholder(element, badgeType) {
  *
  * @param {HTMLElement} element
  */
+function restoreNestedPlaceholders(element) {
+  element.querySelectorAll(`[${REPLACED_ATTR}]`).forEach((nested) => {
+    restoreElement(nested);
+  });
+}
+
 function restoreElement(element) {
   const original = element._blockBlueOriginal;
   if (!original) return;
@@ -1044,6 +1077,9 @@ function restoreElement(element) {
   delete element._blockBlueOriginal;
   delete element._blockBlueOriginalPadding;
   delete element._blockBlueUsername;
+
+  // Quoted posts are part of this post; reveal them together
+  restoreNestedPlaceholders(element);
 
   // Keep PROCESSED_ATTR so it won't be re-hidden until a full rescan
 }
@@ -1151,6 +1187,7 @@ function processElement(element) {
     element.parentElement &&
     element.parentElement.closest('article, [role="article"]')
   ) {
+    if (element.getAttribute(REPLACED_ATTR)) restoreElement(element);
     return;
   }
 
@@ -1169,6 +1206,8 @@ function processElement(element) {
   if (badgeType) {
     replaceWithPlaceholder(element, badgeType);
     hiddenCount++;
+  } else {
+    restoreNestedPlaceholders(element);
   }
 }
 
