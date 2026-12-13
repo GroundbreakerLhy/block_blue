@@ -475,6 +475,7 @@ function reprocessUsers(usernames) {
   document.querySelectorAll(SELECTORS.join(", ")).forEach((element) => {
     if (!usernames.has(extractUsername(element))) return;
     if (element.getAttribute(REPLACED_ATTR)) return;
+    if (element._blockBlueRevealed) return;
     element.removeAttribute(PROCESSED_ATTR);
     processElement(element);
   });
@@ -830,6 +831,7 @@ function refreshUser(username) {
   document.querySelectorAll(SELECTORS.join(", ")).forEach((element) => {
     const owner = element._blockBlueUsername || extractUsername(element);
     if (owner !== username) return;
+    if (element._blockBlueRevealed) return;
     if (element.getAttribute(REPLACED_ATTR)) restoreElement(element);
     element.removeAttribute(PROCESSED_ATTR);
     processElement(element);
@@ -885,6 +887,25 @@ function isOnFollowingTab() {
   }
 
   return false;
+}
+
+/**
+ * Stop X's post navigation from swallowing the first pointer press on a
+ * placeholder.  The placeholder's own click handler still runs.
+ */
+function setupPlaceholderClickGuard() {
+  const guard = (event) => {
+    const target = event.target;
+    if (
+      target instanceof Element &&
+      target.closest(".block-blue-placeholder")
+    ) {
+      event.stopPropagation();
+    }
+  };
+
+  window.addEventListener("pointerdown", guard, true);
+  window.addEventListener("mousedown", guard, true);
 }
 
 /**
@@ -966,6 +987,7 @@ function replaceWithPlaceholder(element, badgeType) {
   // Keep a reference for restoration
   element._blockBlueOriginal = fragment;
   element._blockBlueOriginalPadding = element.style.padding;
+  delete element._blockBlueRevealed;
 
   element.setAttribute(REPLACED_ATTR, "true");
 
@@ -991,10 +1013,15 @@ function replaceWithPlaceholder(element, badgeType) {
   show.textContent = chrome.i18n.getMessage("placeholderShow");
   bar.appendChild(show);
 
-  // Click to reveal
-  bar.addEventListener("click", () => {
+  // Click to reveal.  Stop the click from reaching X's post navigation.
+  bar.addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    element._blockBlueRevealed = true;
     restoreElement(element);
   });
+  bar.addEventListener("pointerdown", (event) => event.stopPropagation());
+  bar.addEventListener("mousedown", (event) => event.stopPropagation());
 
   element.appendChild(bar);
 }
@@ -1184,9 +1211,10 @@ function rescanAll() {
   document.querySelectorAll(`[${REPLACED_ATTR}]`).forEach((el) => {
     restoreElement(el);
   });
-  // Clear processed markers
+  // Clear processed markers and manual reveal state
   document.querySelectorAll(`[${PROCESSED_ATTR}]`).forEach((el) => {
     el.removeAttribute(PROCESSED_ATTR);
+    delete el._blockBlueRevealed;
   });
 
   hiddenCount = 0;
@@ -1409,6 +1437,7 @@ async function init() {
 
   // Listeners are always active so the plugin can be toggled at runtime
   setupBioFeed();
+  setupPlaceholderClickGuard();
   setupMessageListener();
   setupStorageListener();
   setupUrlChangeDetection();
