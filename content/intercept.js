@@ -12,6 +12,7 @@
   const AI_PATTERN = /AI|\b[aA][iI]\b/;
   const matched = new Map();
   const following = new Set();
+  const verified = new Map();
 
   function post(type, payload) {
     window.postMessage({ source: SOURCE, type, ...payload }, "*");
@@ -27,6 +28,46 @@
     post("bio", { username: name, description });
   }
 
+  function badgeTypeOf(node) {
+    const verification = node.verification;
+    const legacy = node.legacy;
+    const type = String(
+      (verification && verification.verified_type) ||
+        (legacy && legacy.verified_type) ||
+        "",
+    ).toLowerCase();
+
+    if (type === "business") return "gold";
+    if (type === "government") return "gray";
+
+    if (
+      node.is_blue_verified === true ||
+      (verification && verification.is_blue_verified === true) ||
+      (legacy &&
+        (legacy.is_blue_verified === true || legacy.verified === true)) ||
+      type === "blue"
+    ) {
+      return "blue";
+    }
+
+    if (verification && verification.verified === true) return "blue";
+    return "";
+  }
+
+  function readBio(profileBio, legacy) {
+    if (profileBio) {
+      if (typeof profileBio.description === "string") {
+        if (profileBio.description) return profileBio.description;
+      }
+      const bioText = profileBio.bio_text;
+      if (typeof bioText === "string") return bioText;
+      if (bioText && typeof bioText.text === "string") return bioText.text;
+    }
+    return legacy && typeof legacy.description === "string"
+      ? legacy.description
+      : "";
+  }
+
   function scan(node) {
     if (!node || typeof node !== "object") return;
 
@@ -39,18 +80,31 @@
     const legacy = node.legacy;
     const profileBio = node.profile_bio;
     const username =
-      (core && core.screen_name) || (legacy && legacy.screen_name);
-    const description =
-      (profileBio && profileBio.description) ||
-      (legacy && legacy.description);
+      (core && (core.screen_name || core.username)) ||
+      (legacy && legacy.screen_name);
+    const description = readBio(profileBio, legacy);
+    const isFollowing =
+      (legacy && legacy.following === true) ||
+      (node.relationship && node.relationship.following === true) ||
+      (node.relationship_perspectives &&
+        node.relationship_perspectives.following === true);
 
-    if (username && legacy && legacy.following === true) {
+    const badge = username ? badgeTypeOf(node) : "";
+    if (username && badge) {
+      const name = username.toLowerCase();
+      if (verified.get(name) !== badge) {
+        verified.set(name, badge);
+        post("verified", { username: name, badge });
+      }
+    }
+
+    if (username && isFollowing) {
       const name = username.toLowerCase();
       if (!following.has(name)) {
         following.add(name);
         post("following", { username: name });
       }
-    } else if (username && typeof description === "string") {
+    } else if (username && description) {
       report(username, description);
     }
 
@@ -61,7 +115,18 @@
   }
 
   function handleText(text) {
-    if (!text || !text.includes('"description"')) return;
+    if (!text || text.length > 8_000_000) return;
+    if (text[0] !== "{" && text[0] !== "[") return;
+    if (
+      !text.includes('"profile_bio"') &&
+      !text.includes('"relationship_perspectives"') &&
+      !text.includes('"is_blue_verified"') &&
+      !text.includes('"verified_type"') &&
+      !text.includes('"verification"') &&
+      !(text.includes('"screen_name"') && text.includes('"description"'))
+    ) {
+      return;
+    }
     scan(JSON.parse(text));
   }
 
@@ -71,7 +136,12 @@
       const input = args[0];
       const url =
         typeof input === "string" ? input : (input && input.url) || "";
-      if (url.includes("/i/api/graphql/")) {
+      const type = (response.headers.get("content-type") || "").toLowerCase();
+      if (
+        type.includes("json") ||
+        url.includes("/i/api/") ||
+        url.includes("/graphql")
+      ) {
         response.clone().text().then(handleText);
       }
       return response;
@@ -88,7 +158,14 @@
 
   XMLHttpRequest.prototype.send = function (...args) {
     this.addEventListener("load", () => {
-      if (String(this.__blockBlueUrl || "").includes("/i/api/graphql/")) {
+      const type = (this.getResponseHeader("content-type") || "").toLowerCase();
+      const url = String(this.__blockBlueUrl || "");
+      if (
+        (this.responseType === "" || this.responseType === "text") &&
+        (type.includes("json") ||
+          url.includes("/i/api/") ||
+          url.includes("/graphql"))
+      ) {
         handleText(this.responseText);
       }
     });
@@ -104,6 +181,9 @@
       if (!following.has(username)) {
         post("bio", { username, description });
       }
+    }
+    for (const [username, badge] of verified) {
+      post("verified", { username, badge });
     }
     for (const username of following) {
       post("following", { username });

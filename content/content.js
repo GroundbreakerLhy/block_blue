@@ -26,7 +26,12 @@ const PROCESSED_ATTR = "data-block-blue-processed";
 const REPLACED_ATTR = "data-block-blue-replaced";
 
 /** CSS selectors for containers that may hold verified badges */
-const SELECTORS = ['[data-testid="tweet"]', '[data-testid="UserCell"]'];
+const SELECTORS = [
+  '[data-testid="tweet"]',
+  "article",
+  '[role="article"]',
+  '[data-testid="UserCell"]',
+];
 
 /** Containers that render a user bio (profile header, hover card, user cell) */
 const BIO_SELECTOR = '[data-testid="UserDescription"]';
@@ -40,6 +45,12 @@ const NAME_BLOCK_SELECTOR =
 
 /** Matches the uppercase AI acronym anywhere, or any-case standalone "ai" */
 const AI_BIO_PATTERN = /AI|\b[aA][iI]\b/;
+
+/** How long a profile bio lookup is trusted */
+const BIO_CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+
+/** Minimum gap between profile bio lookups */
+const BIO_LOOKUP_INTERVAL = 800;
 
 /**
  * Partial aria-label keywords used by Twitter for the verified badge
@@ -98,6 +109,22 @@ let whitelistSet = new Set();
 
 /** Usernames blocked for mentioning AI in their bio (lowercase) */
 let aiBlockedSet = new Set();
+
+/** Usernames known to be followed from timeline data (lowercase) */
+let followingSet = new Set();
+
+/** Verified badge type known from X data: username -> blue/gold/gray */
+const verifiedUsers = new Map();
+
+/** Cached bio lookup results: username -> { ai, at } */
+let bioAiCache = {};
+
+/** Pending profile bio lookups */
+const bioQueue = [];
+const bioQueued = new Set();
+let bioTimer = null;
+let bioCacheTimer = null;
+let bioCooldownUntil = 0;
 
 /** Running count of elements hidden during this page session */
 let hiddenCount = 0;
@@ -245,11 +272,15 @@ function toggleBlockingForSession() {
 function isVerifiedBadge(svg) {
   if (!svg || svg.tagName.toLowerCase() !== "svg") return false;
 
+  // New (Nov 2026) X web app: test ids are gone, the badge is an icon
+  const icon = svg.getAttribute("data-icon") || "";
+  if (icon.startsWith("icon-verified")) return true;
+
   // Primary: aria-label contains a known "verified" keyword
   const label = (svg.getAttribute("aria-label") || "").toLowerCase();
   if (label && VERIFIED_KEYWORDS.some((kw) => label.includes(kw))) return true;
 
-  // Fallback: structural check — the Twitter badge is a 22×22 SVG with ≥2 <path>s
+  // Fallback: structural check — the classic badge is a 22×22 SVG with ≥2 <path>s
   if (
     svg.getAttribute("viewBox") === "0 0 22 22" &&
     svg.querySelectorAll("path").length >= 2
@@ -267,24 +298,36 @@ function isVerifiedBadge(svg) {
  * @returns {'blue'|'gold'|'gray'|null}
  */
 function getBadgeColorType(svg) {
-  const color = getComputedStyle(svg).color;
-  const match = color.match(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)/);
-  if (!match) return null;
+  const style = getComputedStyle(svg);
 
-  const r = parseInt(match[1], 10);
-  const g = parseInt(match[2], 10);
-  const b = parseInt(match[3], 10);
+  for (const value of [style.color, style.fill]) {
+    const match = String(value).match(
+      /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/,
+    );
+    if (!match) continue;
 
-  // Blue badge — e.g. rgb(29, 155, 240)
-  if (b > 180 && r < 80) return BADGE_TYPES.BLUE;
+    const r = parseInt(match[1], 10);
+    const g = parseInt(match[2], 10);
+    const b = parseInt(match[3], 10);
 
-  // Gold badge — e.g. rgb(229, 175, 29)
-  if (r > 180 && g > 140 && b < 80) return BADGE_TYPES.GOLD;
+    // Blue badge — e.g. rgb(29, 155, 240)
+    if (b > 180 && r < 80) return BADGE_TYPES.BLUE;
 
-  // Gray badge — approximately equal RGB channels in the mid range
-  if (Math.abs(r - g) < 40 && Math.abs(g - b) < 40 && r > 70 && r < 200) {
-    return BADGE_TYPES.GRAY;
+    // Gold badge — e.g. rgb(229, 175, 29)
+    if (r > 180 && g > 140 && b < 80) return BADGE_TYPES.GOLD;
+
+    // Gray badge — approximately equal RGB channels in the mid range
+    if (Math.abs(r - g) < 40 && Math.abs(g - b) < 40 && r > 70 && r < 200) {
+      return BADGE_TYPES.GRAY;
+    }
   }
+
+  // New X icons carry their type/colour in the icon name when the computed
+  // colour is inherited or otherwise not an rgb value.
+  const icon = (svg.getAttribute("data-icon") || "").toLowerCase();
+  if (icon.includes("business")) return BADGE_TYPES.GOLD;
+  if (icon.includes("government")) return BADGE_TYPES.GRAY;
+  if (icon.includes("verified")) return BADGE_TYPES.BLUE;
 
   return null;
 }
@@ -401,7 +444,13 @@ function scanBios(root) {
     if (!AI_BIO_PATTERN.test(bio.textContent || "")) continue;
 
     const username = extractBioUsername(bio);
-    if (!username || whitelistSet.has(username) || aiBlockedSet.has(username))
+    if (
+      !username ||
+      whitelistSet.has(username) ||
+      followingSet.has(username) ||
+      verifiedUsers.get(username) === BADGE_TYPES.BLUE ||
+      aiBlockedSet.has(username)
+    )
       continue;
 
     aiBlockedSet.add(username);
@@ -432,20 +481,26 @@ function reprocessUsers(usernames) {
 }
 
 /**
- * Accept an AI bio forwarded by the GraphQL interceptor.
+ * Remember a username as AI-blocked and re-evaluate its rendered content.
  *
  * @param {string} username
- * @param {string} description
  */
-function acceptBio(username, description) {
-  if (!username || !description || !AI_BIO_PATTERN.test(description)) return;
-
+function markAiUser(username) {
   const name = username.toLowerCase();
-  if (whitelistSet.has(name) || aiBlockedSet.has(name)) return;
+  if (
+    !name ||
+    whitelistSet.has(name) ||
+    followingSet.has(name) ||
+    verifiedUsers.get(name) === BADGE_TYPES.BLUE ||
+    aiBlockedSet.has(name)
+  ) {
+    return;
+  }
 
   aiBlockedSet.add(name);
   settings.aiBlocked.push(name);
   settings.aiBlocked = sortWhitelist(settings.aiBlocked);
+  dequeueBioLookup(name);
 
   if (aiSaveTimer) clearTimeout(aiSaveTimer);
   aiSaveTimer = setTimeout(saveAiBlockedNow, 500);
@@ -454,8 +509,50 @@ function acceptBio(username, description) {
 }
 
 /**
- * A followed account must never be blocked for its bio.  Drop it from the AI
- * list and restore anything already replaced.
+ * Accept an AI bio forwarded by the interceptor or the profile lookup.
+ *
+ * @param {string} username
+ * @param {string} description
+ */
+function acceptBio(username, description) {
+  if (!username || !description || !AI_BIO_PATTERN.test(description)) return;
+  markAiUser(username);
+}
+
+/**
+ * Accept a verified badge type read from X's own data.
+ *
+ * @param {string} username
+ * @param {string} badge – blue/gold/gray
+ */
+function acceptVerified(username, badge) {
+  if (!username || !badge) return;
+  const name = username.toLowerCase();
+  if (verifiedUsers.get(name) === badge) return;
+
+  verifiedUsers.set(name, badge);
+  dequeueBioLookup(name);
+  refreshUser(name);
+}
+
+/**
+ * Check whether any replaced element belongs to a username.
+ *
+ * @param {string} username
+ * @returns {boolean}
+ */
+function hasBlockedElements(username) {
+  for (const element of document.querySelectorAll(`[${REPLACED_ATTR}]`)) {
+    if ((element._blockBlueUsername || extractUsername(element)) === username) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * A followed account must never be blocked.  Drop it from the AI list and
+ * restore anything already replaced.
  *
  * @param {string} username
  */
@@ -463,12 +560,127 @@ function acceptFollowing(username) {
   if (!username) return;
 
   const name = username.toLowerCase();
-  if (!aiBlockedSet.has(name)) return;
+  followingSet.add(name);
+  dequeueBioLookup(name);
 
-  aiBlockedSet.delete(name);
-  settings.aiBlocked = settings.aiBlocked.filter((u) => u !== name);
-  saveAiBlockedNow();
-  unblockUser(name);
+  const wasAiBlocked = aiBlockedSet.has(name);
+  if (wasAiBlocked) {
+    aiBlockedSet.delete(name);
+    settings.aiBlocked = settings.aiBlocked.filter((u) => u !== name);
+    saveAiBlockedNow();
+  }
+
+  if (wasAiBlocked || hasBlockedElements(name)) unblockUser(name);
+}
+
+/**
+ * Queue a background profile lookup for an author whose bio is not in the
+ * timeline payload.  Results are cached locally for a week.
+ *
+ * @param {string} username
+ */
+function dequeueBioLookup(username) {
+  const index = bioQueue.indexOf(username);
+  if (index !== -1) bioQueue.splice(index, 1);
+  bioQueued.delete(username);
+}
+
+function queueBioLookup(username) {
+  const name = username.toLowerCase();
+  if (
+    !name ||
+    whitelistSet.has(name) ||
+    followingSet.has(name) ||
+    verifiedUsers.has(name) ||
+    aiBlockedSet.has(name)
+  ) {
+    return;
+  }
+
+  const cached = bioAiCache[name];
+  if (cached && Date.now() - cached.at <= BIO_CACHE_TTL) {
+    if (cached.ai) markAiUser(name);
+    return;
+  }
+
+  if (bioQueued.has(name)) return;
+  bioQueued.add(name);
+  bioQueue.push(name);
+  scheduleBioLookup();
+}
+
+/**
+ * Persist the bio lookup cache with a short debounce.
+ */
+function persistBioCache() {
+  if (bioCacheTimer) clearTimeout(bioCacheTimer);
+  bioCacheTimer = setTimeout(() => {
+    if (isContextValid()) chrome.storage.local.set({ bioAiCache }, () => {});
+  }, 1000);
+}
+
+/**
+ * Schedule the next profile lookup.
+ */
+function scheduleBioLookup() {
+  if (bioTimer || !bioQueue.length) return;
+  bioTimer = setTimeout(runBioLookup, BIO_LOOKUP_INTERVAL);
+}
+
+/**
+ * Fetch one profile page and read its `meta[name="description"]`, which is
+ * the bio.  Runs one request at a time to stay polite.
+ */
+async function runBioLookup() {
+  bioTimer = null;
+  if (!isContextValid()) return;
+  if (!settings.enabled || sessionUnblocked || Date.now() < bioCooldownUntil) {
+    scheduleBioLookup();
+    return;
+  }
+
+  const username = bioQueue.shift();
+  if (!username) return;
+
+  bioQueued.delete(username);
+
+  try {
+    if (
+      whitelistSet.has(username) ||
+      followingSet.has(username) ||
+      verifiedUsers.has(username)
+    ) {
+      return;
+    }
+
+    const response = await fetch(`/${username}`);
+
+    if (response.status === 429) {
+      bioCooldownUntil = Date.now() + 60_000;
+    } else if (response.ok) {
+      const doc = new DOMParser().parseFromString(
+        await response.text(),
+        "text/html",
+      );
+      const canonical = (
+        doc.querySelector('meta[property="og:url"]')?.content || ""
+      )
+        .toLowerCase()
+        .replace(/\/$/, "");
+
+      if (canonical.endsWith(`/${username}`)) {
+        const description = (
+          doc.querySelector('meta[name="description"]')?.content || ""
+        ).trim();
+        const ai = AI_BIO_PATTERN.test(description);
+        bioAiCache[username] = { ai, at: Date.now() };
+        persistBioCache();
+        if (ai) markAiUser(username);
+      }
+    }
+  } finally {
+    scheduleBioLookup();
+  }
 }
 
 /**
@@ -483,6 +695,7 @@ function setupBioFeed() {
     if (!data || data.source !== "block-blue") return;
 
     if (data.type === "bio") acceptBio(data.username, data.description);
+    if (data.type === "verified") acceptVerified(data.username, data.badge);
     if (data.type === "following") acceptFollowing(data.username);
   });
 
@@ -557,7 +770,7 @@ function isFollowedInElement(element) {
   if (element.querySelector('[data-testid$="-unfollow"]')) return true;
 
   // Button whose text matches "Following" keywords (works on UserCells)
-  const buttons = element.querySelectorAll('[role="button"]');
+  const buttons = element.querySelectorAll('button, [role="button"]');
   for (const btn of buttons) {
     const text = (btn.textContent || "").trim().toLowerCase();
     if (FOLLOWING_KEYWORDS.some((kw) => text === kw.toLowerCase())) {
@@ -613,7 +826,7 @@ function isFollowedOnPage(username) {
  *
  * @param {string} username – Lowercase username
  */
-function unblockUser(username) {
+function refreshUser(username) {
   document.querySelectorAll(SELECTORS.join(", ")).forEach((element) => {
     const owner = element._blockBlueUsername || extractUsername(element);
     if (owner !== username) return;
@@ -621,6 +834,10 @@ function unblockUser(username) {
     element.removeAttribute(PROCESSED_ATTR);
     processElement(element);
   });
+}
+
+function unblockUser(username) {
+  refreshUser(username);
 }
 
 /**
@@ -643,6 +860,7 @@ function learnFollowedUsers(root) {
     if (!username || whitelistSet.has(username)) continue;
 
     addToWhitelist(username);
+    followingSet.add(username);
     unblockUser(username);
     changed = true;
   }
@@ -688,6 +906,7 @@ function setupFollowClickListener() {
           if (!isContextValid()) return;
           // If no unfollow button for this user remains → unfollow confirmed
           if (!isFollowedOnPage(username) && removeFromWhitelist(username)) {
+            followingSet.delete(username);
             saveWhitelistNow();
             rescanAll();
           }
@@ -704,6 +923,7 @@ function setupFollowClickListener() {
       const username = followButtonUsername(followBtn);
       // Follow is instant (no dialog) — save immediately
       if (username && addToWhitelist(username)) {
+        followingSet.add(username);
         saveWhitelistNow();
         rescanAll();
       }
@@ -806,6 +1026,29 @@ function restoreElement(element) {
 // ============================================================
 
 /**
+ * Find the verified badge type owned by a container, ignoring badges that
+ * belong to a quoted post nested inside it.
+ *
+ * @param {HTMLElement} element
+ * @returns {string|null} One of BADGE_TYPES values, or null.
+ */
+function findBadgeType(element) {
+  for (const svg of element.querySelectorAll("svg")) {
+    if (!isVerifiedBadge(svg)) continue;
+
+    const owner = svg.closest('article, [role="article"]');
+    if (owner && owner !== element) continue;
+
+    if (svg.closest('a[href*="/status/"]')) continue;
+
+    const badgeType = getBadgeColorType(svg);
+    if (badgeType) return badgeType;
+  }
+
+  return null;
+}
+
+/**
  * Check whether a container element should be blocked, and if so return
  * the reason/badge type.  Returns `null` when the element should NOT be
  * blocked.
@@ -823,20 +1066,15 @@ function getBlockBadgeType(element) {
   if (!settings.enabled || sessionUnblocked) return null;
 
   const username = extractUsername(element);
-  if (username && whitelistSet.has(username)) return null;
-
-  let badgeType = null;
-
-  for (const svg of element.querySelectorAll("svg")) {
-    if (!isVerifiedBadge(svg)) continue;
-
-    // Ignore badges that live inside a quoted-tweet card (they belong to a
-    // different author)
-    if (svg.closest('a[href*="/status/"]')) continue;
-
-    badgeType = getBadgeColorType(svg);
-    if (badgeType) break;
+  if (
+    username &&
+    (whitelistSet.has(username) || followingSet.has(username))
+  ) {
+    return null;
   }
+
+  const knownBadge = username ? verifiedUsers.get(username) : null;
+  let badgeType = knownBadge || findBadgeType(element);
 
   if (badgeType === BADGE_TYPES.BLUE) {
     if (!settings.hideBlue) return null;
@@ -881,9 +1119,24 @@ function getBlockBadgeType(element) {
  * @param {HTMLElement} element
  */
 function processElement(element) {
+  // A quoted post is part of its parent article; never process it separately
+  if (
+    element.parentElement &&
+    element.parentElement.closest('article, [role="article"]')
+  ) {
+    return;
+  }
+
   // Skip already-processed elements
   if (element.getAttribute(PROCESSED_ATTR)) return;
   element.setAttribute(PROCESSED_ATTR, "true");
+
+  const username = extractUsername(element);
+  if (username && !isOnFollowingTab() && !isFollowedInElement(element)) {
+    const knownBadge = verifiedUsers.get(username);
+    const badgeType = knownBadge || findBadgeType(element);
+    if (!badgeType) queueBioLookup(username);
+  }
 
   const badgeType = getBlockBadgeType(element);
   if (badgeType) {
@@ -1128,7 +1381,10 @@ async function init() {
   await loadSettings();
 
   // One-time migration: merge old followed-users cache into unified whitelist
-  const local = await chrome.storage.local.get({ followedUsers: [] });
+  const local = await chrome.storage.local.get({
+    followedUsers: [],
+    bioAiCache: {},
+  });
   if (Array.isArray(local.followedUsers) && local.followedUsers.length > 0) {
     let migrated = false;
     for (const u of local.followedUsers) {
@@ -1136,6 +1392,19 @@ async function init() {
     }
     if (migrated) saveWhitelistNow();
     chrome.storage.local.remove("followedUsers");
+  }
+
+  if (local.bioAiCache && typeof local.bioAiCache === "object") {
+    const now = Date.now();
+    for (const [name, entry] of Object.entries(local.bioAiCache)) {
+      if (
+        entry &&
+        typeof entry.at === "number" &&
+        now - entry.at <= BIO_CACHE_TTL
+      ) {
+        bioAiCache[name] = entry;
+      }
+    }
   }
 
   // Listeners are always active so the plugin can be toggled at runtime
